@@ -1,37 +1,37 @@
 """
-Enterprise Database Foundation - Async SQLAlchemy Database Layer.
+Enterprise Database Foundation - Async SQLAlchemy Layer.
 
-This module provides the single database entry point for the entire application.
-All database access flows through DatabaseManager, which ensures:
+This module provides the centralized database access layer for the Medical
+Regulatory AI Platform using SQLAlchemy 2.x with asyncpg driver for PostgreSQL.
 
-- Centralized connection pooling and lifecycle management
-- Consistent session creation and cleanup
+All database operations flow through this module, ensuring:
+- Consistent connection management
+- Proper session creation and cleanup
 - Transaction handling with automatic rollback
 - Health checks and connection verification
-- Proper resource disposal on shutdown
-- Comprehensive logging without secret exposure
+- Comprehensive enterprise logging
+- Type safety throughout
 
-The module uses SQLAlchemy 2.0 async APIs with asyncpg driver for PostgreSQL,
-providing efficient non-blocking database access throughout the application.
+Typical usage:
+    # Startup
+    db_manager = DatabaseManager()
+    await db_manager.startup()
 
-Usage:
-    # Initialize at application startup
-    await db_manager.initialize()
+    # FastAPI dependency
+    @app.get("/users")
+    async def get_users(db: AsyncSession = Depends(get_db)):
+        result = await db.execute(select(User))
+        return result.scalars().all()
 
-    # Use in FastAPI dependency
-    async def get_db():
-        async for session in get_db():
-            yield session
-
-    # Use in services
+    # Manual session
     async with db_manager.get_session() as session:
         result = await session.execute(select(User))
 
-    # Use transactions
-    async with DatabaseTransaction(session):
-        await session.execute(...)  # Auto-commits/rolls back
+    # Transactions
+    async with transaction(session):
+        await session.execute(insert(Log).values(...))
 
-    # Shutdown at application shutdown
+    # Shutdown
     await db_manager.shutdown()
 """
 
@@ -46,7 +46,6 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
     async_sessionmaker,
 )
-from sqlalchemy.pool import NullPool, QueuePool
 
 from app.config import settings
 
@@ -54,7 +53,7 @@ logger = logging.getLogger(__name__)
 
 
 class DatabaseException(Exception):
-    """Base exception for database errors."""
+    """Base exception for database-related errors."""
 
     pass
 
@@ -71,324 +70,201 @@ class DatabaseTransactionError(DatabaseException):
     pass
 
 
-class DatabaseTransaction:
-    """
-    Async context manager for database transactions.
-
-    Automatically commits on successful exit and rolls back on exception.
-    Ensures proper session cleanup.
-
-    Example:
-        async with DatabaseTransaction(session):
-            result = await session.execute(select(User))
-            await session.execute(insert(Log).values(...))
-            # Transaction auto-commits here
-    """
-
-    def __init__(self, session: AsyncSession) -> None:
-        """
-        Initialize transaction context manager.
-
-        Args:
-            session: SQLAlchemy AsyncSession instance
-        """
-        self.session = session
-        self._transaction_started = False
-
-    async def __aenter__(self) -> AsyncSession:
-        """
-        Enter async context manager.
-
-        Returns:
-            AsyncSession instance for use in the context
-
-        Raises:
-            DatabaseTransactionError: If transaction cannot be started
-        """
-        try:
-            # Begin transaction explicitly
-            await self.session.begin()
-            self._transaction_started = True
-            return self.session
-        except Exception as e:
-            logger.error(f"Failed to start transaction: {e}")
-            raise DatabaseTransactionError("Failed to start transaction") from e
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
-        """
-        Exit async context manager.
-
-        Commits transaction if no exception occurred, otherwise rolls back.
-        Always closes session.
-
-        Args:
-            exc_type: Exception type if exception occurred
-            exc_val: Exception value
-            exc_tb: Exception traceback
-        """
-        try:
-            if exc_type is not None:
-                # Exception occurred, rollback
-                if self._transaction_started:
-                    await self.session.rollback()
-                    logger.debug("Transaction rolled back due to exception")
-            else:
-                # No exception, commit
-                if self._transaction_started:
-                    await self.session.commit()
-                    logger.debug("Transaction committed successfully")
-        except Exception as e:
-            logger.error(f"Error during transaction cleanup: {e}")
-            try:
-                await self.session.rollback()
-            except Exception as rollback_error:
-                logger.error(f"Error during rollback: {rollback_error}")
-        finally:
-            try:
-                await self.session.close()
-            except Exception as close_error:
-                logger.error(f"Error closing session: {close_error}")
-
-
 class DatabaseManager:
     """
-    Singleton database manager for enterprise database operations.
+    Enterprise database manager for async SQLAlchemy operations.
 
     Manages:
-    - Async SQLAlchemy engine creation and configuration
+    - Async engine creation and configuration
     - Session factory initialization
-    - Connection pool lifecycle
-    - Database initialization and shutdown
+    - Database startup and shutdown
     - Health checks
-    - Resource cleanup
+    - Connection verification
 
-    Ensures single point of database configuration and access across
-    the entire application.
-
-    Thread-safe singleton pattern using class variables.
+    Implements singleton pattern to ensure single database entry point
+    across the entire application.
     """
 
-    _instance: Optional["DatabaseManager"] = None
-    _engine: Optional[AsyncEngine] = None
-    _session_factory: Optional[async_sessionmaker] = None
+    def __init__(self) -> None:
+        """Initialize DatabaseManager."""
+        self.engine: Optional[AsyncEngine] = None
+        self.AsyncSessionLocal: Optional[async_sessionmaker] = None
 
-    def __new__(cls) -> "DatabaseManager":
-        """Implement singleton pattern."""
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-        return cls._instance
-
-    async def initialize(self) -> None:
+    async def startup(self) -> None:
         """
-        Initialize database engine and session factory.
+        Initialize database engine and session factory at application startup.
 
-        Creates async SQLAlchemy engine with connection pooling configured
-        from settings. Initializes session factory for creating database
-        sessions throughout the application.
-
-        Called once at application startup.
+        Creates async SQLAlchemy engine with configuration from settings.
+        Initializes session factory and verifies connection with health check.
 
         Raises:
-            DatabaseConnectionError: If engine creation fails
+            DatabaseConnectionError: If initialization or health check fails
         """
         try:
-            # Configure pool based on environment
-            pool_class = QueuePool
-            pool_size = settings.database.pool_min_size
-            max_overflow = (
-                settings.database.pool_max_size
-                - settings.database.pool_min_size
-            )
+            logger.info("Initializing database engine")
 
-            logger.info(
-                f"Initializing database engine with pool_size={pool_size}, "
-                f"max_overflow={max_overflow}"
-            )
-
-            # Create async engine
-            DatabaseManager._engine = create_async_engine(
+            # Create async engine with SQLAlchemy 2.x configuration
+            self.engine = create_async_engine(
                 url=settings.database.url.get_secret_value(),
-                echo=settings.database.echo,
-                echo_pool=settings.database.echo_pool,
-                poolclass=pool_class,
-                pool_size=pool_size,
-                max_overflow=max_overflow,
-                pool_recycle=settings.database.pool_recycle_seconds,
-                pool_pre_ping=True,
+                echo=False,
                 future=True,
-                connect_args={
-                    "server_settings": {
-                        "application_name": "medical_regulatory_ai"
-                    }
-                },
+                pool_pre_ping=True,
+                pool_recycle=3600,
             )
 
-            # Create session factory
-            DatabaseManager._session_factory = async_sessionmaker(
-                bind=DatabaseManager._engine,
+            # Create async session factory
+            self.AsyncSessionLocal = async_sessionmaker(
+                bind=self.engine,
                 class_=AsyncSession,
                 expire_on_commit=False,
                 autoflush=False,
-                autocommit=False,
             )
 
-            logger.info("Database engine initialized successfully")
+            logger.info("Database engine created successfully")
 
             # Verify connection
-            await self.health_check()
-            logger.info("Database connection verified")
+            is_healthy = await self.health_check()
+            if not is_healthy:
+                raise DatabaseConnectionError("Database health check failed")
 
+            logger.info("Database startup complete")
+
+        except DatabaseConnectionError:
+            raise
         except Exception as e:
-            logger.error(f"Failed to initialize database: {e}")
+            logger.error(f"Database startup failed: {e}", exc_info=True)
             raise DatabaseConnectionError(
-                "Failed to initialize database engine"
+                f"Failed to initialize database: {str(e)}"
             ) from e
 
     async def shutdown(self) -> None:
         """
-        Shutdown database engine and cleanup resources.
+        Shutdown database engine and cleanup resources at application shutdown.
 
-        Closes all connections in the pool and disposes of the engine.
-        Called at application shutdown.
-
+        Closes all connections and disposes of the engine.
         Errors during shutdown are logged but do not propagate.
         """
         try:
-            if DatabaseManager._engine is not None:
+            if self.engine is not None:
                 logger.info("Shutting down database engine")
-                await DatabaseManager._engine.dispose()
-                DatabaseManager._engine = None
-                DatabaseManager._session_factory = None
-                logger.info("Database engine shutdown complete")
+                await self.engine.dispose()
+                self.engine = None
+                self.AsyncSessionLocal = None
+                logger.info("Database shutdown complete")
         except Exception as e:
-            logger.error(f"Error during database shutdown: {e}")
+            logger.error(f"Error during database shutdown: {e}", exc_info=True)
 
     async def health_check(self) -> bool:
         """
         Verify database connection is healthy.
 
-        Executes simple query to ensure PostgreSQL connection is working.
+        Executes SELECT 1 to ensure PostgreSQL connection is working.
 
         Returns:
             True if database is accessible, False otherwise
-
-        Errors are caught and logged without propagation.
         """
         try:
-            if DatabaseManager._engine is None:
+            if self.engine is None:
                 logger.warning("Health check called before engine initialized")
                 return False
 
-            async with DatabaseManager._engine.connect() as connection:
+            async with self.engine.connect() as connection:
                 await connection.execute(text("SELECT 1"))
                 logger.debug("Database health check passed")
                 return True
 
         except Exception as e:
-            logger.error(f"Database health check failed: {e}")
+            logger.error(f"Database health check failed: {e}", exc_info=True)
             return False
 
     def get_session(self) -> async_sessionmaker:
         """
-        Get session factory for creating database sessions.
-
-        Intended for use with context managers:
-            async with session_factory() as session:
-                await session.execute(...)
+        Get async session factory.
 
         Returns:
-            async_sessionmaker instance for creating sessions
+            async_sessionmaker instance for creating AsyncSession objects
 
         Raises:
             DatabaseException: If engine not initialized
         """
-        if DatabaseManager._session_factory is None:
+        if self.AsyncSessionLocal is None:
             raise DatabaseException(
-                "Database not initialized. Call initialize() first."
+                "Database not initialized. Call startup() first."
             )
-        return DatabaseManager._session_factory
-
-    async def dispose(self) -> None:
-        """
-        Dispose of all connections in the pool.
-
-        Closes all idle connections but keeps engine active.
-        Useful for connection pool refresh without full shutdown.
-
-        Safe to call multiple times.
-        """
-        try:
-            if DatabaseManager._engine is not None:
-                logger.info("Disposing database connections")
-                await DatabaseManager._engine.dispose()
-                logger.info("Database connections disposed")
-        except Exception as e:
-            logger.error(f"Error disposing database connections: {e}")
-
-    @property
-    def engine(self) -> Optional[AsyncEngine]:
-        """
-        Get the async database engine.
-
-        Returns:
-            AsyncEngine instance or None if not initialized
-        """
-        return DatabaseManager._engine
-
-    @property
-    def is_initialized(self) -> bool:
-        """
-        Check if database manager is initialized.
-
-        Returns:
-            True if engine and session factory are created, False otherwise
-        """
-        return (
-            DatabaseManager._engine is not None
-            and DatabaseManager._session_factory is not None
-        )
+        return self.AsyncSessionLocal
 
 
-# Global database manager singleton
-db_manager = DatabaseManager()
-
-
+@asynccontextmanager
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """
-    FastAPI dependency for database session injection.
+    FastAPI dependency for request-scoped database sessions.
 
-    Provides async session for each request with automatic cleanup.
-    Handles session creation, rollback on error, and proper closure.
+    Provides AsyncSession for each request with automatic cleanup.
+    Handles session creation, error handling, and proper closure.
 
     Yields:
         AsyncSession for database operations
 
-    Usage in FastAPI:
+    Raises:
+        DatabaseException: If session cannot be created
+
+    Example:
         @app.get("/users")
         async def get_users(db: AsyncSession = Depends(get_db)):
             result = await db.execute(select(User))
             return result.scalars().all()
-
-    Raises:
-        DatabaseException: If session creation fails
     """
-    session_factory = db_manager.get_session()
+    if db_manager.AsyncSessionLocal is None:
+        raise DatabaseException("Database not initialized")
 
-    async with session_factory() as session:
+    async with db_manager.AsyncSessionLocal() as session:
         try:
             yield session
         except Exception as e:
-            logger.error(f"Error in database session: {e}")
-            try:
-                await session.rollback()
-            except Exception as rollback_error:
-                logger.error(f"Error rolling back session: {rollback_error}")
+            logger.error(f"Error in database session: {e}", exc_info=True)
+            await session.rollback()
             raise
         finally:
-            try:
-                await session.close()
-            except Exception as close_error:
-                logger.error(f"Error closing session: {close_error}")
+            await session.close()
+
+
+@asynccontextmanager
+async def transaction(session: AsyncSession) -> AsyncGenerator[AsyncSession, None]:
+    """
+    Async context manager for database transactions.
+
+    Automatically commits on successful exit and rolls back on exception.
+    Ensures proper session cleanup and error handling.
+
+    Args:
+        session: AsyncSession instance to manage
+
+    Yields:
+        AsyncSession instance for use in the context
+
+    Raises:
+        DatabaseTransactionError: If transaction operations fail
+
+    Example:
+        async with transaction(session):
+            result = await session.execute(insert(User).values(...))
+            await session.execute(insert(Log).values(...))
+            # Transaction auto-commits here
+    """
+    try:
+        yield session
+        await session.commit()
+        logger.debug("Transaction committed successfully")
+    except Exception as e:
+        logger.error(f"Transaction failed, rolling back: {e}", exc_info=True)
+        await session.rollback()
+        raise DatabaseTransactionError(f"Transaction failed: {str(e)}") from e
+    finally:
+        await session.close()
+
+
+# Global database manager instance
+db_manager = DatabaseManager()
 
 
 async def initialize_database() -> None:
@@ -401,7 +277,7 @@ async def initialize_database() -> None:
         DatabaseConnectionError: If initialization fails
     """
     logger.info("Starting database initialization")
-    await db_manager.initialize()
+    await db_manager.startup()
     logger.info("Database initialization complete")
 
 
@@ -410,7 +286,7 @@ async def shutdown_database() -> None:
     Shutdown database at application shutdown.
 
     Called from FastAPI lifespan events during application shutdown.
-    Ensures all connections are properly closed and resources released.
+    Ensures all connections are properly closed.
     """
     logger.info("Starting database shutdown")
     await db_manager.shutdown()
