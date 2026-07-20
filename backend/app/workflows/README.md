@@ -1,23 +1,30 @@
 # Workflows
 
-LangGraph workflow definitions and orchestration.
+LangGraph multi-agent orchestration and state machine definitions.
 
-## Overview
+## Workflow Categories
 
-Workflows combine agents and services into coordinated processes using LangGraph's state machine pattern.
+- **ingestion/** - Document ingestion and evidence extraction workflows
+- **retrieval/** - Evidence retrieval and ranking workflows
+- **authoring/** - Regulatory document authoring workflows
+- **review/** - Peer review and approval workflows
+- **publication/** - Document publication and distribution workflows
+- **shared/** - Shared workflow utilities and state definitions
 
-## Structure
+## Design Principles
 
-Each workflow should:
-- Define clear input/output schemas
-- Use type hints
-- Include error handling
-- Document state transitions
+- LangGraph graph definitions
+- Clear input/output schemas using Pydantic
+- Full type hints
+- State machine patterns
+- Error handling and retries
+- Human-in-the-loop checkpoints
+- Audit trail integration
 
-## Examples
+## State Management
 
-Typical workflows:
-- Evidence collection workflow
-- Document authoring workflow
-- Quality assurance workflow
-- Regulatory approval workflow
+All workflows use structured state with:
+- Evidence traceability
+- Workflow step history
+- User action tracking
+- Compliance audit logs

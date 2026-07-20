@@ -2,23 +2,26 @@
 
 Data access layer using the repository pattern.
 
-## Overview
+## Repository Categories
 
-Repositories provide a clean abstraction over the data layer, supporting:
-- Database queries
-- Entity retrieval and persistence
-- Filtering and pagination
+- **evidence/** - Evidence entity persistence
+- **workflow/** - Workflow state and history
+- **audit/** - Audit trail and compliance logs
+- **document/** - Regulatory documents
+- **user/** - User and team management
+
+## Design Principles
+
+- Repository pattern for data abstraction
+- Async database operations
+- Type-safe entity access
+- Query filtering and pagination
 - Transaction management
+- No ORM leakage to upper layers
 
-## Structure
+## Data Consistency
 
-Each repository corresponds to a domain entity:
-- `evidence_repository.py` - Evidence data access
-- `document_repository.py` - Document data access
-- etc.
-
-## Patterns
-
-- Use async methods for I/O
-- Return domain models, not ORM objects
-- Implement filtering as method parameters
+- ACID compliance for critical operations
+- Evidence immutability guarantees
+- Audit trail completeness
+- Reference integrity

@@ -1,17 +1,29 @@
 # Prompts
 
-Prompt templates and management for AI models.
+Prompt templates and management organized by business capability.
 
-## Structure
+## Prompt Organization
 
-- **system_prompts.py** - System-level prompts
-- **task_prompts.py** - Task-specific prompts
-- **few_shot_examples.py** - Few-shot learning examples
-- **templates/** - Prompt template files
+- **evidence/** - Evidence extraction and enrichment prompts
+- **retrieval/** - Evidence ranking and relevance prompts
+- **authoring/** - Document generation prompts
+- **quality/** - Quality assessment prompts
+- **safety/** - Safety analysis prompts
+- **governance/** - Compliance and governance prompts
+- **shared/** - Common utility prompts
 
-## Best Practices
+## Content Structure
 
-- Version all prompt changes
-- Document prompt performance metrics
-- Include example outputs
-- Test prompt variations
+Each folder contains:
+- `system_prompts.py` - System role and instructions
+- `task_prompts.py` - Specific task prompts
+- `few_shot_examples.py` - Few-shot examples
+- `templates/` - Prompt template files (if needed)
+
+## Prompt Management
+
+- Version control for all prompts
+- Performance metrics tracking
+- Example outputs documentation
+- Variation testing support
+- Evidence-first prompt design
