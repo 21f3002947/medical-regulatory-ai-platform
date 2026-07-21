@@ -43,7 +43,7 @@ class DocumentVersionCreateRequest(BaseModel):
     )
 
     sha256_checksum: str = Field(
-        regex="^[a-f0-9]{64}$",
+        pattern="^[a-f0-9]{64}$",
         description="SHA-256 checksum as hex string (64 chars)",
     )
 
