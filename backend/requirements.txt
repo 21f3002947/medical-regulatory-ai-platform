@@ -6,7 +6,7 @@ pydantic-settings==2.1.0
 
 # AI/ML
 langchain==0.1.0
-langgraph==0.0.1
+langgraph==0.0.9
 anthropic==0.7.0
 
 # Database
