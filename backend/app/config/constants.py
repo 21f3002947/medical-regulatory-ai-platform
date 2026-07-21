@@ -106,7 +106,7 @@ DB_ECHO_POOL_ENABLED = False
 # ============================================================
 
 # Must match the embedding model configured for the platform.
-EMBEDDING_DIMENSION = 1536
+PGVECTOR_DIMENSION = 1536
 
 EMBEDDING_BATCH_SIZE = 32
 
@@ -181,7 +181,7 @@ EVIDENCE_SEARCH_TOP_K = 10
 
 # Default enterprise retention period (~7 years).
 # Can be overridden through settings if required.
-DEFAULT_AUDIT_RETENTION_DAYS = 2555
+EVIDENCE_AUDIT_RETENTION_DAYS = 2555
 
 
 # ============================================================

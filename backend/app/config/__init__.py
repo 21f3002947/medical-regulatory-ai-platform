@@ -110,6 +110,7 @@ except Exception as e:
         "variables are set. See .env.example for required variables."
     ) from e
 
+
 __all__ = [
     # Settings classes
     "Settings",
