@@ -108,6 +108,14 @@ class TemplateSection(BaseORMModel):
         doc="Is this section available for use?",
     )
 
+    # Soft delete flag
+    is_deleted: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        doc="Soft delete flag",
+    )
+
     # Relationships
     template: Mapped["Template"] = relationship(
         back_populates="sections",
@@ -117,7 +125,7 @@ class TemplateSection(BaseORMModel):
 
     parent_section: Mapped["TemplateSection | None"] = relationship(
         back_populates="children",
-        remote_side=[id],
+        remote_side="[TemplateSection.id]",
         lazy="joined",
         foreign_keys=[parent_section_id],
         doc="Parent section (if any)",

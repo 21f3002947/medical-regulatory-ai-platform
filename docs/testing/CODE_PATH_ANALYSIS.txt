@@ -1,0 +1,304 @@
+================================================================================
+EXACT CODE PATH: API Endpoint → Service → Repository → Database
+================================================================================
+
+REQUEST: POST /api/v1/governance/documents
+
+================================================================================
+STEP 1: API Endpoint receives request
+================================================================================
+
+File: backend/app/api/v1/governance/documents.py:63-90
+
+    @router.post("", response_model=DocumentResponse, status_code=201)
+    async def register_document(
+        request: DocumentCreateRequest,
+        service: DocumentService = Depends(get_document_service),  ← Dependency
+    ) -> DocumentResponse:
+        try:
+            document = await service.register_document(...)
+            return DocumentResponse.model_validate(document)  ← Returns HTTP 201
+        except ...
+
+KEY: The service is injected via get_document_service dependency
+
+================================================================================
+STEP 2: Dependency Injection Chain - Session Created
+================================================================================
+
+File: backend/app/api/v1/governance/documents.py:44-60
+
+    async def get_document_service(
+        session: AsyncSession = Depends(get_db_session)  ← Another dependency
+    ) -> DocumentService:
+        doc_repo = DocumentRepository(session)
+        version_repo = DocumentVersionRepository(session)
+        template_repo = TemplateRepository(session)
+        version_service = DocumentVersionService(version_repo, doc_repo)
+        template_service = TemplateService(...)
+        validation_service = MetadataValidationService(session)
+
+        return DocumentService(
+            doc_repo=doc_repo,
+            version_repo=version_repo,
+            template_repo=template_repo,
+            version_service=version_service,
+            template_service=template_service,
+            validation_service=validation_service,
+        )
+
+KEY: The session is obtained from get_db_session
+
+================================================================================
+STEP 3: Session Context Manager - THE CRITICAL BUG
+================================================================================
+
+File: backend/app/api/v1/governance/documents.py:36-41
+
+    async def get_db_session() -> AsyncSession:
+        """Get database session."""
+        SessionLocal = db_manager.get_session()
+
+        async with SessionLocal() as session:  ← Transaction starts
+            yield session
+            # ← When this exits, session closes WITHOUT COMMIT!
+
+KEY:
+- ✅ Session created and transaction begins
+- ❌ Session closes WITHOUT calling commit()
+- ❌ SQLAlchemy AsyncSession.__aexit__ only calls close(), not commit()
+
+================================================================================
+STEP 4: Service Layer - Calls Repository
+================================================================================
+
+File: backend/app/services/governance/document_service.py:110-211
+
+    async def register_document(
+        self,
+        document_number: str,
+        title: str,
+        template_id: UUID,
+        document_type_id: UUID,
+        submission_type_id: UUID,
+        regulatory_authority_id: UUID,
+        created_by: str,
+        description: Optional[str] = None,
+        processing_stage_id: Optional[UUID] = None,
+        validation_status_id: Optional[UUID] = None,
+    ) -> Document:
+        """Register new regulated document."""
+        try:
+            # ... validation code ...
+
+            document = await self.doc_repo.create(  ← Calls repository
+                document_number=document_number,
+                title=title,
+                description=description,
+                document_type_id=document_type_id,
+                submission_type_id=submission_type_id,
+                regulatory_authority_id=regulatory_authority_id,
+                template_id=template_id,
+                processing_stage_id=processing_stage_id,
+                validation_status_id=validation_status_id,
+                current_version_id=None,
+                created_by=created_by,
+                updated_by=created_by,
+            )
+
+            logger.info(f"Registered document: {document_number}")
+            return document  ← Returns object
+
+KEY:
+- Service calls repository.create()
+- Service returns the created document object
+
+================================================================================
+STEP 5: Repository Creates Entity - THE REAL BUG
+================================================================================
+
+File: backend/app/repositories/base.py:118-145
+
+    async def create(self, **kwargs) -> T:
+        """Create and persist a new entity."""
+        try:
+            entity = self.model(**kwargs)            ← Create object
+            self.session.add(entity)                 ← Add to session
+            await self.session.flush()               ← FLUSH only!
+            logger.debug(f"Created {self.model.__name__} with id {entity.id}")
+            return entity
+        except SQLAlchemyIntegrityError as e:
+            await self.session.rollback()
+            raise IntegrityError(...) from e
+        except Exception as e:
+            await self.session.rollback()
+            raise DatabaseError(...) from e
+
+KEY:
+- ✅ Object created in memory
+- ✅ Object added to session
+- ✅ Session flushed (data sent to database buffer)
+- ❌ NO COMMIT! Transaction NOT committed
+- Returns object that's not actually persisted
+
+================================================================================
+STEP 6: Control Returns to API Endpoint
+================================================================================
+
+File: backend/app/api/v1/governance/documents.py:63-90
+
+    @router.post("", response_model=DocumentResponse, status_code=201)
+    async def register_document(
+        request: DocumentCreateRequest,
+        service: DocumentService = Depends(get_document_service),
+    ) -> DocumentResponse:
+        try:
+            document = await service.register_document(...)  ← Returned
+            logger.info(f"Document registered: {document.document_number}")
+            return DocumentResponse.model_validate(document)  ← HTTP 201!
+        except ...
+
+KEY:
+- Service returns (object from unflushed transaction)
+- API returns HTTP 201
+- Dependency context manager exit is triggered
+
+================================================================================
+STEP 7: Session Context Manager Exits - DATA LOST
+================================================================================
+
+File: backend/app/api/v1/governance/documents.py:36-41
+
+    async def get_db_session() -> AsyncSession:
+        SessionLocal = db_manager.get_session()
+        async with SessionLocal() as session:
+            yield session
+            # ← This line exits the context manager
+            # ← SQLAlchemy calls session.__aexit__()
+            # ← session.__aexit__() calls session.close()
+            # ← close() does NOT commit the transaction!
+            # ← Transaction is rolled back
+            # ← DATA IS LOST!
+
+KEY:
+- Context manager exits (no explicit commit)
+- SQLAlchemy's AsyncSession.__aexit__ is called
+- Session.close() is called (NOT commit!)
+- Database transaction is rolled back
+- ALL CHANGES ARE LOST
+
+================================================================================
+THE RESULT
+================================================================================
+
+CLIENT SEES:
+    HTTP/1.1 201 Created
+    Content-Type: application/json
+
+    {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "document_number": "DOC-001",
+      "title": "Test Document",
+      ...
+    }
+
+DATABASE CONTAINS:
+    SELECT * FROM document WHERE document_number = 'DOC-001';
+    -- Returns: 0 rows (empty result)
+
+RESULT:
+    ❌ HTTP 201 returned
+    ❌ Data NOT persisted
+    ❌ Silent failure
+
+================================================================================
+THE FIX (THREE OPTIONS)
+================================================================================
+
+OPTION 1: Update Repository.create() to commit (RECOMMENDED)
+─────────────────────────────────────────────────────────────
+
+File: backend/app/repositories/base.py:135
+
+    async def create(self, **kwargs) -> T:
+        try:
+            entity = self.model(**kwargs)
+            self.session.add(entity)
+            await self.session.flush()
+            await self.session.commit()  ← ADD THIS LINE
+            logger.debug(f"Created {self.model.__name__} with id {entity.id}")
+            return entity
+        except ...
+
+WHY:
+- Each CRUD operation self-contained
+- Clear that data is persisted
+- Consistent across all repositories
+- Follows repository pattern conventions
+
+
+OPTION 2: Use transaction() context manager in API
+────────────────────────────────────────────────────
+
+File: backend/app/api/v1/governance/documents.py:36-41
+
+    from app.db.database import transaction
+
+    async def get_db_session() -> AsyncSession:
+        SessionLocal = db_manager.get_session()
+        async with SessionLocal() as session:
+            async with transaction(session):  ← ADD THIS
+                yield session
+
+WHY:
+- Explicit commit at dependency level
+- Uses existing transaction() helper from database.py
+- Clear transaction boundaries
+
+
+OPTION 3: Wrap endpoint in transaction
+────────────────────────────────────────
+
+File: backend/app/api/v1/governance/documents.py:63-90
+
+    from app.db.database import transaction
+
+    @router.post("", response_model=DocumentResponse, status_code=201)
+    async def register_document(
+        request: DocumentCreateRequest,
+        service: DocumentService = Depends(get_document_service),
+    ) -> DocumentResponse:
+        try:
+            async with transaction(service.doc_repo.session):  ← ADD THIS
+                document = await service.register_document(...)
+                logger.info(f"Document registered: {document.document_number}")
+                return DocumentResponse.model_validate(document)
+        except ...
+
+WHY:
+- Transaction explicitly managed at HTTP boundary
+- Clear commit on successful response
+- Explicit rollback on error
+
+================================================================================
+KEY TAKEAWAY
+================================================================================
+
+The exact problem:
+
+    APIEndpoint
+    └── get_document_service dependency
+        └── get_db_session dependency
+            └── async with SessionLocal() as session:
+                └── yield session
+                    └── [Later, context exits without commit]
+                        └── SessionRepository.create()
+                            └── session.flush()  [NO COMMIT!]
+
+Result: flush() sends data to buffer, but context manager exits without
+        commit(), so database rolls back the transaction and data is lost.
+
+Ironically, database.py HAS the correct transaction() context manager with
+explicit commit, but it's not being used by the Document endpoints.
+
+================================================================================

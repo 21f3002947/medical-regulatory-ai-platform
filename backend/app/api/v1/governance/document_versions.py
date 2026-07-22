@@ -5,7 +5,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.database import db_manager
 from app.repositories.document_registry import DocumentVersionRepository, DocumentRepository
-from app.services.governance import DocumentVersionService
+from app.repositories.base import NotFoundError, IntegrityError
+from app.services.governance import DocumentVersionService, VersionServiceError, DuplicateChecksumError
 from app.schemas.governance import (
     DocumentVersionCreateRequest, DocumentVersionResponse, DocumentVersionListResponse,
     PaginatedResponse,
@@ -15,7 +16,10 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/documents/{document_id}/versions", tags=["versions"])
 
 async def get_db_session() -> AsyncSession:
-    async with db_manager.get_session() as session:
+    """Get database session."""
+    SessionLocal = db_manager.get_session()
+
+    async with SessionLocal() as session:
         yield session
 
 async def get_version_service(session: AsyncSession = Depends(get_db_session)) -> DocumentVersionService:
@@ -43,9 +47,18 @@ async def create_version(
         )
         logger.info(f"Version uploaded: {document_id}")
         return DocumentVersionResponse.model_validate(version)
-    except Exception as e:
-        logger.error(f"Upload failed: {str(e)}")
+    except NotFoundError:
+        logger.info(f"Document not found: {document_id}")
+        raise HTTPException(status_code=404, detail="Document not found")
+    except DuplicateChecksumError as e:
+        logger.warning(f"Duplicate checksum: {str(e)}")
+        raise HTTPException(status_code=409, detail=str(e))
+    except VersionServiceError as e:
+        logger.warning(f"Upload failed: {str(e)}")
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error uploading version: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 @router.get("", response_model=PaginatedResponse[DocumentVersionListResponse], summary="List versions")
 async def list_versions(
@@ -61,7 +74,11 @@ async def list_versions(
             items=[DocumentVersionListResponse.model_validate(v) for v in versions],
             total=total, skip=skip, limit=limit, has_more=skip + limit < total,
         )
+    except NotFoundError:
+        logger.info(f"Document not found: {document_id}")
+        raise HTTPException(status_code=404, detail="Document not found")
     except Exception as e:
+        logger.error(f"Error listing versions: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @router.get("/current", response_model=DocumentVersionResponse, summary="Get current version")
@@ -73,9 +90,10 @@ async def get_current_version(
     try:
         version = await service.get_current_version(document_id)
         if not version:
-            raise HTTPException(status_code=404, detail="No current version")
+            raise HTTPException(status_code=404, detail="No current version found")
         return DocumentVersionResponse.model_validate(version)
     except HTTPException:
         raise
     except Exception as e:
+        logger.error(f"Error retrieving current version: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")

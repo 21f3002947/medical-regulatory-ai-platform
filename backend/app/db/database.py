@@ -234,10 +234,10 @@ async def transaction(session: AsyncSession) -> AsyncGenerator[AsyncSession, Non
     Async context manager for database transactions.
 
     Automatically commits on successful exit and rolls back on exception.
-    Ensures proper session cleanup and error handling.
+    Session cleanup is handled by the owning dependency.
 
     Args:
-        session: AsyncSession instance to manage
+        session: AsyncSession instance to manage (created by caller)
 
     Yields:
         AsyncSession instance for use in the context
@@ -249,7 +249,7 @@ async def transaction(session: AsyncSession) -> AsyncGenerator[AsyncSession, Non
         async with transaction(session):
             result = await session.execute(insert(User).values(...))
             await session.execute(insert(Log).values(...))
-            # Transaction auto-commits here
+            # Transaction auto-commits here (session cleanup by dependency)
     """
     try:
         yield session
@@ -259,8 +259,6 @@ async def transaction(session: AsyncSession) -> AsyncGenerator[AsyncSession, Non
         logger.error(f"Transaction failed, rolling back: {e}", exc_info=True)
         await session.rollback()
         raise DatabaseTransactionError(f"Transaction failed: {str(e)}") from e
-    finally:
-        await session.close()
 
 
 # Global database manager instance

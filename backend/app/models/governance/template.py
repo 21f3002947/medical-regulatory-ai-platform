@@ -95,6 +95,14 @@ class Template(BaseORMModel):
         doc="Is this template available for new document associations?",
     )
 
+    # Soft delete flag
+    is_deleted: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        doc="Soft delete flag (for compliance, templates are never hard-deleted)",
+    )
+
     # Relationships
     sections: Mapped[list["TemplateSection"]] = relationship(
         back_populates="template",

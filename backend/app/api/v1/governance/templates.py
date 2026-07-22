@@ -5,7 +5,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.database import db_manager
 from app.repositories.document_registry import TemplateRepository, TemplateSectionRepository
-from app.services.governance import TemplateService, MetadataValidationService
+from app.repositories.base import NotFoundError, IntegrityError
+from app.services.governance import TemplateService, MetadataValidationService, TemplateServiceError
 from app.schemas.governance import (
     TemplateCreateRequest, TemplateUpdateRequest, TemplateResponse, TemplateListResponse,
     PaginatedResponse,
@@ -15,7 +16,10 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/templates", tags=["templates"])
 
 async def get_db_session() -> AsyncSession:
-    async with db_manager.get_session() as session:
+    """Get database session."""
+    SessionLocal = db_manager.get_session()
+
+    async with SessionLocal() as session:
         yield session
 
 async def get_template_service(session: AsyncSession = Depends(get_db_session)) -> TemplateService:
@@ -40,8 +44,15 @@ async def register_template(
         )
         logger.info(f"Template registered: {template.template_name}")
         return TemplateResponse.model_validate(template)
-    except Exception as e:
+    except IntegrityError as e:
+        logger.warning(f"Template registration failed: {str(e)}")
+        raise HTTPException(status_code=409, detail=str(e))
+    except TemplateServiceError as e:
+        logger.warning(f"Template registration failed: {str(e)}")
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error registering template: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 @router.get("", response_model=PaginatedResponse[TemplateListResponse], summary="List templates")
 async def list_templates(
@@ -57,6 +68,7 @@ async def list_templates(
             total=total, skip=skip, limit=limit, has_more=skip + limit < total,
         )
     except Exception as e:
+        logger.error(f"Error listing templates: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @router.get("/{template_id}", response_model=TemplateResponse, summary="Get template")
@@ -68,8 +80,12 @@ async def get_template(
     try:
         template = await service.get_template(template_id)
         return TemplateResponse.model_validate(template)
-    except Exception:
+    except NotFoundError:
+        logger.info(f"Template not found: {template_id}")
         raise HTTPException(status_code=404, detail="Template not found")
+    except Exception as e:
+        logger.error(f"Error retrieving template: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 @router.put("/{template_id}", response_model=TemplateResponse, summary="Update template")
 async def update_template(
@@ -81,8 +97,15 @@ async def update_template(
     try:
         template = await service.update_template(template_id, description=request.description)
         return TemplateResponse.model_validate(template)
-    except Exception as e:
+    except NotFoundError:
+        logger.info(f"Template not found for update: {template_id}")
+        raise HTTPException(status_code=404, detail="Template not found")
+    except TemplateServiceError as e:
+        logger.warning(f"Template update failed: {str(e)}")
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error updating template: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 @router.delete("/{template_id}", status_code=204, summary="Delete template")
 async def delete_template(
@@ -92,5 +115,12 @@ async def delete_template(
     """Deactivate template."""
     try:
         await service.deactivate_template(template_id)
-    except Exception as e:
+    except NotFoundError:
+        logger.info(f"Template not found for deletion: {template_id}")
+        raise HTTPException(status_code=404, detail="Template not found")
+    except TemplateServiceError as e:
+        logger.warning(f"Template deletion failed: {str(e)}")
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error deleting template: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Internal server error")

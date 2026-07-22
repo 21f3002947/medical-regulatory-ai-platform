@@ -129,5 +129,6 @@ class DocumentVersion(BaseORMModel):
     document: Mapped["Document"] = relationship(
         back_populates="versions",
         lazy="joined",
+        foreign_keys=[document_id],
         doc="Parent document",
     )

@@ -115,10 +115,10 @@ class DocumentService:
         document_type_id: UUID,
         submission_type_id: UUID,
         regulatory_authority_id: UUID,
-        processing_stage_id: UUID,
-        validation_status_id: UUID,
         created_by: str,
         description: Optional[str] = None,
+        processing_stage_id: Optional[UUID] = None,
+        validation_status_id: Optional[UUID] = None,
     ) -> Document:
         """
         Register new regulated document.
@@ -160,6 +160,26 @@ class DocumentService:
             if template is None or not template.active_flag:
                 logger.error(f"Template not found or inactive: {template_id}")
                 raise DocumentServiceError(f"Template not found or not active")
+
+            # Use default processing stage and validation status if not provided
+            # Default: processing_stage='Uploaded', validation_status='Pending'
+            if processing_stage_id is None:
+                processing_stage_id = await self.validation_service.get_default_processing_stage()
+                if processing_stage_id is None:
+                    logger.error("Could not retrieve default processing stage 'Uploaded'")
+                    raise DocumentServiceError(
+                        "Default processing stage not configured. Please ensure reference data is seeded."
+                    )
+                logger.debug(f"Using default processing stage: {processing_stage_id}")
+
+            if validation_status_id is None:
+                validation_status_id = await self.validation_service.get_default_validation_status()
+                if validation_status_id is None:
+                    logger.error("Could not retrieve default validation status 'Pending'")
+                    raise DocumentServiceError(
+                        "Default validation status not configured. Please ensure reference data is seeded."
+                    )
+                logger.debug(f"Using default validation status: {validation_status_id}")
 
             # Validate all metadata
             is_valid, errors = await self.validation_service.validate_all_document_metadata(

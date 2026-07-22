@@ -143,6 +143,7 @@ class Document(BaseORMModel):
         back_populates="document",
         cascade="all, delete-orphan",
         lazy="selectin",
+        foreign_keys="[DocumentVersion.document_id]",
         doc="All immutable versions of this document",
     )
 

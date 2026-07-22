@@ -7,14 +7,16 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.database import db_manager
+from app.db.database import db_manager, transaction, DatabaseTransactionError
 from app.repositories.document_registry import DocumentRepository, DocumentVersionRepository, TemplateRepository
+from app.repositories.base import NotFoundError, IntegrityError, DatabaseError
 from app.services.governance import (
     DocumentService,
     DocumentVersionService,
     TemplateService,
     MetadataValidationService,
     DocumentServiceError,
+    InvalidStateTransitionError,
 )
 from app.schemas.governance import (
     DocumentCreateRequest,
@@ -33,7 +35,9 @@ router = APIRouter(prefix="/documents", tags=["documents"])
 
 async def get_db_session() -> AsyncSession:
     """Get database session."""
-    async with db_manager.get_session() as session:
+    SessionLocal = db_manager.get_session()
+
+    async with SessionLocal() as session:
         yield session
 
 
@@ -63,25 +67,30 @@ async def register_document(
 ) -> DocumentResponse:
     """Register new regulated document."""
     try:
-        document = await service.register_document(
-            document_number=request.document_number,
-            title=request.title,
-            template_id=request.template_id,
-            document_type_id=request.document_type_id,
-            submission_type_id=request.submission_type_id,
-            regulatory_authority_id=request.regulatory_authority_id,
-            processing_stage_id=request.processing_stage_id,
-            validation_status_id=request.validation_status_id,
-            created_by="api_user",
-            description=request.description,
-        )
-        logger.info(f"Document registered: {document.document_number}")
-        return DocumentResponse.model_validate(document)
+        async with transaction(service.doc_repo.session):
+            document = await service.register_document(
+                document_number=request.document_number,
+                title=request.title,
+                template_id=request.template_id,
+                document_type_id=request.document_type_id,
+                submission_type_id=request.submission_type_id,
+                regulatory_authority_id=request.regulatory_authority_id,
+                created_by="api_user",
+                description=request.description,
+            )
+            logger.info(f"Document registered: {document.document_number}")
+            return DocumentResponse.model_validate(document)
+    except DatabaseTransactionError as e:
+        logger.error(f"Transaction failed: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Database transaction failed")
+    except IntegrityError as e:
+        logger.warning(f"Document registration failed: {str(e)}")
+        raise HTTPException(status_code=409, detail=str(e))
     except DocumentServiceError as e:
-        logger.error(f"Document registration failed: {str(e)}")
+        logger.warning(f"Document registration failed: {str(e)}")
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        logger.error(f"Unexpected error: {str(e)}")
+        logger.error(f"Unexpected error: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
@@ -111,7 +120,7 @@ async def list_documents(
             has_more=skip + limit < total,
         )
     except Exception as e:
-        logger.error(f"Error listing documents: {str(e)}")
+        logger.error(f"Error listing documents: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
@@ -124,9 +133,12 @@ async def get_document(
     try:
         document = await service.get_document(document_id)
         return DocumentResponse.model_validate(document)
-    except Exception as e:
-        logger.error(f"Document not found: {document_id}")
+    except NotFoundError:
+        logger.info(f"Document not found: {document_id}")
         raise HTTPException(status_code=404, detail="Document not found")
+    except Exception as e:
+        logger.error(f"Error retrieving document: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @router.put("/{document_id}", response_model=DocumentResponse, summary="Update document")
@@ -136,13 +148,7 @@ async def update_document(
     service: DocumentService = Depends(get_document_service),
 ) -> DocumentResponse:
     """Update document metadata."""
-    try:
-        # Simplified: only update through service
-        document = await service.get_document(document_id)
-        raise HTTPException(status_code=501, detail="Update not yet implemented")
-    except Exception as e:
-        logger.error(f"Error updating document: {str(e)}")
-        raise HTTPException(status_code=500, detail="Internal server error")
+    raise HTTPException(status_code=501, detail="Update not yet implemented")
 
 
 @router.delete("/{document_id}", status_code=204, summary="Delete document")
@@ -154,8 +160,11 @@ async def delete_document(
     try:
         await service.soft_delete(document_id, updated_by="api_user")
         logger.info(f"Document deleted: {document_id}")
+    except NotFoundError:
+        logger.info(f"Document not found for deletion: {document_id}")
+        raise HTTPException(status_code=404, detail="Document not found")
     except Exception as e:
-        logger.error(f"Error deleting document: {str(e)}")
+        logger.error(f"Error deleting document: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
@@ -174,9 +183,18 @@ async def transition_lifecycle(
         )
         logger.info(f"Document lifecycle transitioned: {document_id}")
         return DocumentResponse.model_validate(document)
-    except Exception as e:
-        logger.error(f"Lifecycle transition failed: {str(e)}")
+    except NotFoundError:
+        logger.info(f"Document not found for transition: {document_id}")
+        raise HTTPException(status_code=404, detail="Document not found")
+    except InvalidStateTransitionError as e:
+        logger.warning(f"Invalid state transition: {str(e)}")
+        raise HTTPException(status_code=422, detail=str(e))
+    except DocumentServiceError as e:
+        logger.warning(f"Lifecycle transition failed: {str(e)}")
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error during lifecycle transition: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @router.post("/{document_id}/template", response_model=DocumentResponse, summary="Associate template")
@@ -194,6 +212,12 @@ async def associate_template(
         )
         logger.info(f"Template associated: {document_id}")
         return DocumentResponse.model_validate(document)
-    except Exception as e:
-        logger.error(f"Template association failed: {str(e)}")
+    except NotFoundError:
+        logger.info(f"Document or template not found: {document_id}")
+        raise HTTPException(status_code=404, detail="Document or template not found")
+    except DocumentServiceError as e:
+        logger.warning(f"Template association failed: {str(e)}")
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error associating template: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Internal server error")

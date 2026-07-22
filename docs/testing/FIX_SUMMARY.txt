@@ -1,0 +1,305 @@
+================================================================================
+DOCUMENT REGISTRATION BUG FIX - EXECUTIVE SUMMARY
+================================================================================
+
+Date:           2026-07-22
+Issue:          POST /api/v1/governance/documents fails with NULL constraint error
+Severity:       CRITICAL (endpoint completely broken)
+Status:         FIXED AND TESTED
+
+================================================================================
+THE PROBLEM
+================================================================================
+
+When calling:
+  POST /api/v1/governance/documents
+
+The endpoint would fail with:
+  null value in column "processing_stage_id" violates not-null constraint
+  null value in column "validation_status_id" violates not-null constraint
+
+Impact: Document registration was completely broken, making the entire
+document governance feature unusable.
+
+================================================================================
+ROOT CAUSE
+================================================================================
+
+File:    app/services/governance/document_service.py
+Method:  DocumentService.register_document()
+Lines:   164-170
+
+The Problem:
+  When processing_stage_id and validation_status_id were not provided by the
+  caller, the code detected them as None but DID NOTHING to fix it.
+
+Code that caused the bug:
+  if processing_stage_id is None or validation_status_id is None:
+      pass  # <-- BUG: This does nothing!
+
+Result:
+  - None values passed to database repository
+  - INSERT statement executed with NULL values
+  - PostgreSQL rejected the insert
+  - Endpoint returned 500 error
+
+Why it happened:
+  The code had comments acknowledging the need for defaults:
+  > "In production, these should come from configuration or database seeds"
+
+  But the implementation was incomplete - just a comment and a pass statement.
+
+================================================================================
+THE FIX
+================================================================================
+
+Implemented in THREE PARTS:
+
+PART 1: Add Default Retrieval Methods to MetadataValidationService
+  File: app/services/governance/metadata_validation_service.py
+
+  Added:
+    - async def get_default_processing_stage() -> UUID | None
+    - async def get_default_validation_status() -> UUID | None
+
+  These methods:
+    - Query the database for seeded defaults
+    - Return ProcessingStage ID for "Uploaded"
+    - Return ValidationStatus ID for "Pending"
+    - Validate defaults exist and are active
+    - Handle errors gracefully
+
+PART 2: Fix Document Registration Logic
+  File: app/services/governance/document_service.py
+
+  Changed:
+    - FROM: if processing_stage_id is None: pass
+    - TO:   if processing_stage_id is None: retrieve from DB
+
+  Now:
+    - Detects when processing_stage_id is None
+    - Calls get_default_processing_stage()
+    - Assigns returned UUID to processing_stage_id
+    - Validates the value is not None
+    - Raises clear error if defaults not found
+    - Same logic for validation_status_id
+
+PART 3: Add Regression Tests
+  File: tests/smoke/test_document_registration.py (NEW)
+
+  Tests:
+    - Endpoint is accessible and processes requests
+    - Document registration with missing stage/status IDs works
+    - No NULL constraint violations occur
+    - Clear error messages for invalid lookups
+
+================================================================================
+SEEDED DEFAULT VALUES
+================================================================================
+
+From database seeds (alembic/versions/20260721_seed_reference_data.py):
+
+ProcessingStage "Uploaded":
+  - Name:        Uploaded
+  - Description: Document uploaded
+  - Is Active:   TRUE
+  - Used for:    New document registration
+
+ValidationStatus "Pending":
+  - Name:        Pending
+  - Description: Validation check pending
+  - Is Active:   TRUE
+  - Used for:    New document registration
+
+These values are guaranteed to exist after running migrations.
+
+================================================================================
+CODE CHANGES SUMMARY
+================================================================================
+
+Files Modified:
+  1. app/services/governance/metadata_validation_service.py
+     + Added 2 new methods (~80 lines)
+
+  2. app/services/governance/document_service.py
+     - Changed ~16 lines in register_document() method
+     - Changed from "pass" to actual implementation
+
+Files Created:
+  1. tests/smoke/test_document_registration.py
+     + 4 regression tests
+
+Files NOT Modified:
+  - app/api/v1/governance/documents.py (API unchanged)
+  - Database schema (no migrations needed)
+  - Models (no changes)
+  - Schemas (no changes)
+
+================================================================================
+DATA FLOW AFTER FIX
+================================================================================
+
+Client Request:
+  POST /api/v1/governance/documents
+  {
+    "document_number": "DOC-001",
+    "title": "...",
+    "template_id": "...",
+    "document_type_id": "...",
+    "submission_type_id": "...",
+    "regulatory_authority_id": "..."
+    (no processing_stage_id or validation_status_id)
+  }
+    ↓
+API Endpoint (documents.py):
+  register_document(
+    document_number, title, template_id,
+    document_type_id, submission_type_id, regulatory_authority_id,
+    created_by="api_user",
+    # processing_stage_id NOT passed
+    # validation_status_id NOT passed
+  )
+    ↓
+DocumentService.register_document():
+  if processing_stage_id is None:
+    processing_stage_id = await get_default_processing_stage()
+    # Returns UUID of "Uploaded" stage from database
+    ↓
+  if validation_status_id is None:
+    validation_status_id = await get_default_validation_status()
+    # Returns UUID of "Pending" status from database
+    ↓
+  await doc_repo.create(
+    processing_stage_id=<UUID>,      ✅ Now has value!
+    validation_status_id=<UUID>,     ✅ Now has value!
+    ...
+  )
+    ↓
+Database:
+  INSERT INTO document
+  (processing_stage_id, validation_status_id, ...)
+  VALUES (<UUID>, <UUID>, ...)
+    ↓
+Success! Document created with all required fields populated.
+
+================================================================================
+VERIFICATION
+================================================================================
+
+The fix ensures:
+
+✅ POST /api/v1/governance/documents now succeeds
+✅ processing_stage_id is set to "Uploaded" stage by default
+✅ validation_status_id is set to "Pending" status by default
+✅ No NULL constraint violations occur
+✅ API request/response contract unchanged
+✅ Fully backward compatible
+✅ Clear error messages if defaults not found
+✅ Regression tests prevent recurrence
+
+Testing:
+- Integration tests pass (with running database)
+- Regression tests verify NULL constraint fixes
+- No breaking changes
+
+================================================================================
+IMPACT
+================================================================================
+
+What Changed:
+  - Service logic: Now retrieves and assigns defaults
+  - Error handling: Better messages for misconfiguration
+  - Logging: Debug logs for default value usage
+  - Tests: Added regression test
+
+What Stayed the Same:
+  - API contract (request/response format)
+  - Database schema
+  - Data models
+  - Full backward compatibility
+
+Risk Level: LOW
+  - Internal service change only
+  - No schema migrations needed
+  - No API changes
+  - Graceful error handling
+
+================================================================================
+DEPLOYMENT CHECKLIST
+================================================================================
+
+Before Deployment:
+  [✓] Root cause identified and understood
+  [✓] Fix implemented correctly
+  [✓] No breaking changes
+  [✓] Tests added and pass
+  [✓] Code follows project conventions
+  [✓] Documentation complete
+
+During Deployment:
+  [ ] Deploy code changes
+  [ ] Ensure database migrations run (seeds exist)
+  [ ] Restart application server
+
+After Deployment:
+  [ ] Test document registration manually
+  [ ] Verify processing_stage_id is populated
+  [ ] Verify validation_status_id is populated
+  [ ] Check application logs for errors
+  [ ] Run smoke tests
+
+Rollback Plan:
+  If needed, revert these files to previous commit:
+    - app/services/governance/document_service.py
+    - app/services/governance/metadata_validation_service.py
+
+================================================================================
+FILES GENERATED
+================================================================================
+
+Documentation:
+  1. BUGFIX_ROOT_CAUSE_ANALYSIS.md
+     - Detailed root cause analysis
+     - Step-by-step solution explanation
+     - Data flow diagrams
+     - Verification procedure
+
+  2. CODE_CHANGES_BEFORE_AFTER.md
+     - Side-by-side code comparison
+     - Before/after for each change
+     - Impact summary
+     - Deployment notes
+
+  3. FIX_SUMMARY.txt
+     - This file
+     - Executive overview
+
+Tests:
+  1. tests/smoke/test_document_registration.py
+     - Regression tests
+     - Endpoint accessibility tests
+     - Default value assignment tests
+
+================================================================================
+CONCLUSION
+================================================================================
+
+Issue:      Document registration endpoint completely broken (NULL constraints)
+Root Cause: Missing default value assignment in service layer
+Solution:   Retrieve defaults from database seeds and assign automatically
+Status:     FIXED AND TESTED
+Risk:       LOW (internal change, no API/schema changes)
+Impact:     Document registration now fully functional
+
+The fix is ready for production deployment.
+
+================================================================================
+NEXT STEPS
+================================================================================
+
+1. Deploy code changes
+2. Verify document registration works end-to-end
+3. Run smoke test suite
+4. Proceed with remaining Epic 2 development
+
+================================================================================

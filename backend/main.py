@@ -10,7 +10,8 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from app.config import settings
-from app.db.database import db_manager
+from app.db.database import initialize_database, shutdown_database
+
 from app.api.v1.governance import router as governance_router
 
 # Configure logging
@@ -22,10 +23,14 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     """Application lifespan manager (startup/shutdown)."""
     logger.info("Starting Medical Regulatory AI Platform")
-    await db_manager.initialize()
+
+    await initialize_database()
+
     yield
+
     logger.info("Shutting down Medical Regulatory AI Platform")
-    await db_manager.close()
+
+    await shutdown_database()
 
 
 def create_app() -> FastAPI:

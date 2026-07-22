@@ -1,7 +1,7 @@
 """Seed Milestone 1B reference data.
 
-Revision ID: seed_milestone_1b
-Revises: <to_be_set_by_autogen>
+Revision ID: 20260721_seed_reference_data
+Revises: 46cf811756b7
 Create Date: 2026-07-21
 
 This migration populates the Milestone 1B lookup tables with initial
@@ -15,7 +15,7 @@ from sqlalchemy.dialects import postgresql
 import uuid
 
 
-revision: str = 'seed_milestone_1b'
+revision: str = '20260721_seed_reference_data'
 down_revision: Union[str, Sequence[str], None] = '46cf811756b7'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None

@@ -233,8 +233,8 @@ class MetadataValidationService:
         document_type_id: UUID,
         submission_type_id: UUID,
         regulatory_authority_id: UUID,
-        processing_stage_id: UUID,
-        validation_status_id: UUID,
+        processing_stage_id: UUID | None = None,
+        validation_status_id: UUID | None = None,
     ) -> tuple[bool, list[str]]:
         """
         Validate all document metadata references.
@@ -243,8 +243,8 @@ class MetadataValidationService:
             document_type_id: DocumentType UUID
             submission_type_id: SubmissionType UUID
             regulatory_authority_id: RegulatoryAuthority UUID
-            processing_stage_id: ProcessingStage UUID
-            validation_status_id: ValidationStatus UUID
+            processing_stage_id: ProcessingStage UUID (optional - skipped if None)
+            validation_status_id: ValidationStatus UUID (optional - skipped if None)
 
         Returns:
             Tuple of (is_valid, list_of_errors)
@@ -263,10 +263,10 @@ class MetadataValidationService:
                 f"Invalid or inactive RegulatoryAuthority: {regulatory_authority_id}"
             )
 
-        if not await self.validate_processing_stage(processing_stage_id):
+        if processing_stage_id is not None and not await self.validate_processing_stage(processing_stage_id):
             errors.append(f"Invalid or inactive ProcessingStage: {processing_stage_id}")
 
-        if not await self.validate_validation_status(validation_status_id):
+        if validation_status_id is not None and not await self.validate_validation_status(validation_status_id):
             errors.append(f"Invalid or inactive ValidationStatus: {validation_status_id}")
 
         is_valid = len(errors) == 0
@@ -310,3 +310,61 @@ class MetadataValidationService:
         except Exception as e:
             logger.error(f"Error validating authority compatibility: {str(e)}")
             raise DatabaseError(f"Error validating compatibility: {str(e)}") from e
+
+    async def get_default_processing_stage(self) -> UUID | None:
+        """
+        Retrieve the default processing stage (Uploaded) for new documents.
+
+        Returns:
+            UUID of the 'Uploaded' processing stage, or None if not found
+        """
+        try:
+            from sqlalchemy import select
+
+            query = select(ProcessingStage).where(
+                ProcessingStage.name == "Uploaded"
+            )
+            result = await self.session.execute(query)
+            stage = result.scalar_one_or_none()
+
+            if stage is None:
+                logger.error("Default ProcessingStage 'Uploaded' not found in database")
+                return None
+
+            if not stage.is_active:
+                logger.error("Default ProcessingStage 'Uploaded' is not active")
+                return None
+
+            return stage.id
+        except Exception as e:
+            logger.error(f"Error retrieving default processing stage: {str(e)}")
+            return None
+
+    async def get_default_validation_status(self) -> UUID | None:
+        """
+        Retrieve the default validation status (Pending) for new documents.
+
+        Returns:
+            UUID of the 'Pending' validation status, or None if not found
+        """
+        try:
+            from sqlalchemy import select
+
+            query = select(ValidationStatus).where(
+                ValidationStatus.name == "Pending"
+            )
+            result = await self.session.execute(query)
+            status = result.scalar_one_or_none()
+
+            if status is None:
+                logger.error("Default ValidationStatus 'Pending' not found in database")
+                return None
+
+            if not status.is_active:
+                logger.error("Default ValidationStatus 'Pending' is not active")
+                return None
+
+            return status.id
+        except Exception as e:
+            logger.error(f"Error retrieving default validation status: {str(e)}")
+            return None
